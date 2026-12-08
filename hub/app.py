@@ -6,7 +6,7 @@
   POST /api/notify        工作电脑提交一条要推送的消息
   POST /api/logs          工作电脑批量上传日志
   GET  /api/agent-config  工作电脑定期拉取的运行参数（?host= 顺便登记在线状态）
-  GET  /api/settings      读取全部设置；PUT 覆盖保存
+  GET  /api/settings      读取全部设置；PUT 覆盖保存（总开关关闭时可设 resume_at 定时开启）
   GET  /api/status        Bark 设备数、各工作电脑最近上报时间、今日推送统计
   GET  /api/apps          已知应用列表（设置里的 + 推送记录里出现过的）
   POST /api/test          发一条测试推送（可选 {"app": "Teams"} 用该应用的声音/类型）
@@ -49,6 +49,8 @@ log = logging.getLogger("hub")
 
 DEFAULT_SETTINGS = {
     "enabled": True,                      # 总开关
+    "resume_at": None,                    # 总开关关闭时，到这个时间（Unix 秒）自动开启；None = 不定时
+    "resume_time": "08:00",               # 页面上“定时开启”默认的时刻
     "apps": {                             # 每个应用：enabled + 可选 bark 覆盖；未列出的应用默认开启
         "Teams": {"enabled": True},
         "飞书": {"enabled": True},
@@ -94,6 +96,27 @@ def save_settings(s: dict) -> None:
         tmp = SETTINGS_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(SETTINGS_PATH)
+
+
+def apply_schedule(s: dict | None = None, now: float | None = None) -> dict:
+    """到了定时开启的时间就打开总开关并保存。返回（可能已更新的）设置。"""
+    s = load_settings() if s is None else s
+    now = time.time() if now is None else now
+    at = s.get("resume_at")
+    if not s["enabled"] and isinstance(at, (int, float)) and now >= at:
+        s["enabled"], s["resume_at"] = True, None
+        save_settings(s)
+        log.info("定时开启：推送已开启（预定 %s）", time.strftime("%Y-%m-%d %H:%M", time.localtime(at)))
+    return s
+
+
+def _schedule_loop() -> None:
+    while True:
+        time.sleep(15)
+        try:
+            apply_schedule()
+        except Exception as e:  # noqa: BLE001
+            log.warning("检查定时开启失败: %s", e)
 
 
 def db() -> sqlite3.Connection:
@@ -264,6 +287,8 @@ class LoginReq(BaseModel):
 def _startup() -> None:
     init_db()
     threading.Thread(target=_prune_loop, daemon=True).start()
+    threading.Thread(target=_schedule_loop, daemon=True).start()
+    apply_schedule()
     log.info("hub 启动：Bark 设备 %d 个，服务器 %s", len(BARK_KEYS), BARK_SERVER)
 
 
@@ -305,7 +330,7 @@ def healthz() -> dict:
 @app.post("/api/notify", dependencies=[Depends(auth)])
 def notify(n: Notify, request: Request) -> dict:
     touch_host(n.host, request)
-    s = load_settings()
+    s = apply_schedule()
     app_cfg = s["apps"].get(n.app, {"enabled": True})
     if not s["enabled"]:
         status, detail = "muted", "总开关关闭"
@@ -342,7 +367,7 @@ def agent_config(request: Request, host: str = "") -> dict:
 
 @app.get("/api/settings", dependencies=[Depends(auth)])
 def get_settings() -> dict:
-    return load_settings()
+    return apply_schedule()
 
 
 @app.put("/api/settings", dependencies=[Depends(auth)])
@@ -351,9 +376,16 @@ def put_settings(s: dict) -> dict:
     # 用页面提交的 apps 原样替换（这样可以删除某个应用的覆盖项）
     if isinstance(s.get("apps"), dict):
         merged["apps"] = s["apps"]
+    at = merged.get("resume_at")
+    if merged["enabled"] or not isinstance(at, (int, float)) or isinstance(at, bool):
+        merged["resume_at"] = None  # 手动开启即取消定时
+    old_at = load_settings().get("resume_at")
     save_settings(merged)
+    if merged["resume_at"] != old_at:
+        log.info("定时开启：%s", time.strftime("%Y-%m-%d %H:%M", time.localtime(merged["resume_at"]))
+                 if merged["resume_at"] else "已取消")
     log.info("设置已更新")
-    return merged
+    return apply_schedule(merged)
 
 
 @app.get("/api/status", dependencies=[Depends(auth)])

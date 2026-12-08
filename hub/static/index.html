@@ -95,6 +95,9 @@ main { max-width: 640px; margin: 0 auto;
 .sw input:checked + span { background: var(--ok); }
 .sw input:checked + span::before { transform: translateX(20px); }
 input[type=range] { width: 140px; accent-color: var(--accent); }
+.time-in { border: 0; background: var(--fill); border-radius: 8px; padding: 5px 10px; font-size: 16px;
+  color: var(--text); min-width: 84px; text-align: center; -webkit-appearance: none; appearance: none; }
+.cell.big small { font-size: 13px; font-weight: 400; color: var(--muted); }
 .check { width: 22px; height: 22px; accent-color: var(--accent); flex: none; margin: 0; }
 
 /* ---------- 推送记录 ---------- */
@@ -198,11 +201,17 @@ input[type=range] { width: 140px; accent-color: var(--accent); }
     <section id="tab-settings">
       <div class="group" style="margin-top:12px">
         <label class="cell big">
-          <div class="t" id="enabledText">推送已开启</div>
+          <div class="t"><span id="enabledText">推送已开启</span><small id="enabledHint" class="hidden"></small></div>
           <div class="sw"><input type="checkbox" id="enabled"><span></span></div>
         </label>
+        <label class="cell hidden" id="resumeRow"><div class="t">定时开启<small id="resumeHint">到点自动恢复推送</small></div>
+          <div class="sw"><input type="checkbox" id="resumeOn"><span></span></div></label>
+        <div class="cell hidden" id="resumeTimeRow"><div class="t">时间</div>
+          <input type="time" class="time-in" id="resumeTime"></div>
+        <div class="cell tap hidden" id="resumeDayRow"><div class="t">日期</div>
+          <label class="pick"><span id="resumeDayText"></span><select id="resumeDay"></select></label></div>
       </div>
-      <div class="sec-foot">关闭后所有消息只记录，不推送到手机。</div>
+      <div class="sec-foot">关闭后所有消息只记录，不推送到手机；可以定时在指定时间自动开启。</div>
 
       <div class="sec-title">应用</div>
       <div class="group" id="apps"></div>
@@ -403,6 +412,7 @@ function renderSettings() {
   const s = settings;
   $("enabled").checked = s.enabled;
   $("enabledText").textContent = s.enabled ? "推送已开启" : "推送已暂停";
+  renderResume();
   $("level").value = s.bark.level; $("levelText").textContent = selText($("level"));
   $("levelHint").textContent = (LEVELS.find((l) => l[0] === s.bark.level) || [])[2] || "";
   $("volume").value = s.bark.volume ?? 5; $("volumeVal").textContent = $("volume").value;
@@ -414,6 +424,64 @@ function renderSettings() {
   if (![...$("idle").options].some((o) => o.value === idle)) $("idle").append(el("option", {value: idle, text: idle + " 秒"}));
   $("idle").value = idle; $("idleText").textContent = selText($("idle"));
   renderApps();
+}
+// ---- 定时开启：总开关关闭时，到 settings.resume_at（Unix 秒）由 hub 自动打开
+const WEEK = "日一二三四五六";
+function dayStart(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; }
+function dayLabel(off) {
+  const d = dayStart(new Date()); d.setDate(d.getDate() + off);
+  const md = `${d.getMonth() + 1}月${d.getDate()}日`;
+  return (["今天", "明天", "后天"][off] || "周" + WEEK[d.getDay()]) + " " + md + (off < 3 ? `（周${WEEK[d.getDay()]}）` : "");
+}
+function resumeTarget(off, hm) {
+  const [h, m] = (hm || "08:00").split(":").map(Number);
+  const d = dayStart(new Date()); d.setDate(d.getDate() + off); d.setHours(h, m, 0, 0);
+  return d;
+}
+function resumeOffset() {  // resume_at 是今天起第几天
+  if (!settings.resume_at) return 0;
+  return Math.round((dayStart(new Date(settings.resume_at * 1000)) - dayStart(new Date())) / 86400000);
+}
+function setResume(off, hm) {
+  if (off === 0 && resumeTarget(0, hm) <= new Date()) off = 1;  // 今天这个点已过 → 明天
+  settings.resume_time = hm;
+  settings.resume_at = Math.floor(resumeTarget(off, hm).getTime() / 1000);
+}
+function resumeText() {
+  if (!settings.resume_at) return "";
+  const d = new Date(settings.resume_at * 1000), p = (n) => String(n).padStart(2, "0");
+  const off = resumeOffset(), day = off < 2 ? dayLabel(off).split(" ")[0] : dayLabel(off).replace(/（.*）/, "");
+  return `${day} ${p(d.getHours())}:${p(d.getMinutes())} 自动开启`;
+}
+function renderResume() {
+  const off = !settings.enabled, on = off && !!settings.resume_at;
+  $("resumeRow").classList.toggle("hidden", !off);
+  $("resumeTimeRow").classList.toggle("hidden", !on);
+  $("resumeDayRow").classList.toggle("hidden", !on);
+  $("resumeOn").checked = on;
+  $("enabledHint").classList.toggle("hidden", !on);
+  $("enabledHint").textContent = resumeText();
+  if (!on) return;
+  const d = new Date(settings.resume_at * 1000), p = (n) => String(n).padStart(2, "0");
+  $("resumeTime").value = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  const sel = $("resumeDay"), cur = resumeOffset();
+  const first = resumeTarget(0, $("resumeTime").value) > new Date() ? 0 : 1;
+  fillSelect(sel, Array.from({length: 7}, (_, i) => i + first).map((i) => [String(i), dayLabel(i)]));
+  if (cur > first + 6) sel.append(el("option", {value: String(cur), text: dayLabel(cur)}));
+  sel.value = String(cur); $("resumeDayText").textContent = selText(sel);
+}
+function bindResume() {
+  $("resumeOn").onchange = () => {
+    if ($("resumeOn").checked) setResume(0, settings.resume_time || "08:00");
+    else settings.resume_at = null;
+    renderResume(); save();
+  };
+  $("resumeTime").onchange = () => {
+    if (!$("resumeTime").value) return;
+    setResume(resumeOffset() < 0 ? 0 : resumeOffset(), $("resumeTime").value);
+    renderResume(); save();
+  };
+  $("resumeDay").onchange = () => { setResume(Number($("resumeDay").value), $("resumeTime").value); renderResume(); save(); };
 }
 function pickCell(label, sel, onchange) {
   const span = el("span", {text: selText(sel)});
@@ -461,7 +529,11 @@ function bindSettings() {
   fillSelect($("level"), LEVELS.map((l) => [l[0], l[1]]));
   fillSelect($("sound"), SOUNDS.map((x) => [x, x]), "默认");
   fillSelect($("idle"), IDLE.map(([v, t]) => [String(v), t]));
-  $("enabled").onchange = () => { settings.enabled = $("enabled").checked; renderSettings(); save(); };
+  $("enabled").onchange = () => {
+    settings.enabled = $("enabled").checked;
+    if (settings.enabled) settings.resume_at = null;  // 手动开启即取消定时
+    renderSettings(); save();
+  };
   $("level").onchange = () => { settings.bark.level = $("level").value; renderSettings(); save(); };
   $("volume").oninput = () => { $("volumeVal").textContent = $("volume").value; };
   $("volume").onchange = () => { settings.bark.volume = Number($("volume").value); save(); };
@@ -470,6 +542,7 @@ function bindSettings() {
   $("showBody").onchange = () => { settings.bark.show_body = $("showBody").checked; save(); };
   $("idle").onchange = () => { settings.agent.idle_seconds = Number($("idle").value); renderSettings(); save(); };
   $("testDefault").onclick = () => testPush("", $("testDefault"));
+  bindResume();
 }
 
 // ---------------------------------------------------------------- 状态
@@ -638,7 +711,12 @@ async function start() {
   showTab(tab);
 }
 bindSettings();
-setInterval(() => { if (!document.hidden && settings) loadStatus(); }, 15000);
+setInterval(() => {
+  if (document.hidden || !settings) return;
+  // 定时开启的时间到了：重新拉设置，页面上的开关跟着变
+  if (!settings.enabled && settings.resume_at && Date.now() / 1000 >= settings.resume_at) refreshAll();
+  else loadStatus();
+}, 15000);
 setInterval(() => { if (!document.hidden && tab === "logs" && settings) loadLogs("poll"); }, 4000);
 start();
 </script>
